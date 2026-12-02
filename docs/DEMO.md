@@ -162,7 +162,7 @@ Demo lulus bila:
 
 - Pod pengganti berjalan di node berbeda dari `$NODE`.
 - Job yang sama berakhir `Complete`.
-- Hasil menampilkan `"verified": true`.
+- Hasil menampilkan `"verified": true` dan `resumed_units` lebih besar dari 0 setelah percobaan awal menyimpan checkpoint.
 
 Setelah Job selesai, hidupkan kembali worker lama:
 
@@ -171,6 +171,12 @@ bash scripts/restore-worker.sh "$NODE"
 ```
 
 Output akhirnya akan menunjukkan node kembali `Ready`.
+
+Untuk demo recovery head dan checkpoint bersama-sama, jalankan skenario `combined` pada cluster lab yang sedang tidak dipakai. Skenario ini memeriksa SSH, Kueue, NFS, serta identitas Job dan antrean setelah head pulih.
+
+```bash
+bash tests/recovery.sh --yes --scenario combined --ssh-key ~/.ssh/hpc_lab
+```
 
 ## Langkah 6: tunjukkan bukti eksperimen formal
 

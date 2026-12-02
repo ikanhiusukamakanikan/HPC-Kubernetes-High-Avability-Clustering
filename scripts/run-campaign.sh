@@ -67,7 +67,7 @@ stop_collector() {
   kill -TERM "$COLLECTOR_PID" 2>/dev/null || true
   wait "$COLLECTOR_PID" 2>/dev/null || true
   COLLECTOR_PID=""
-  rm -f "$RUN/current.tmp"
+  rm -f "$RUN/current.tmp" "$RUN/events.tmp" "$RUN/nodes.tmp"
 }
 
 queue_quota() { k get clusterqueue hpc-queue -o jsonpath='{.spec.resourceGroups[0].flavors[0].resources[*].nominalQuota}'; }
@@ -213,7 +213,7 @@ run_recovery() {
   sleep 5
   STOPPED_NODE="$node"
   bash "$ROOT/scripts/fail-worker.sh" "$node" "$RUN"
-  echo '  Waiting for automatic recovery (about 145 s to restart, then the job runs again) ...'
+  echo '  Waiting for Kueue failover and Job completion via the replacement pod ...'
   hpc wait "$job" --timeout 900 >/dev/null || echo "  WARNING: $job did not complete" >&2
   hpc result "$job" > "$RUN/result.txt" 2>&1 || true
   stop_collector 5

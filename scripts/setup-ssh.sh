@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 HEAD="${CLUSTER_NAME}-control-plane"
+update_client() {
+  docker cp "$ROOT/scripts/hpc.py" "$HEAD:/usr/local/lib/hpc.py"
+  python3 "$ROOT/scripts/hpc.py" config > "$ROOT/.runtime/client.json"
+  docker cp "$ROOT/.runtime/client.json" "$HEAD:/etc/hpc/client.json"
+}
+if [[ "${1:-}" == --client-only ]]; then
+  update_client
+  exit
+fi
 docker exec "$HEAD" bash -ceu '
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
@@ -25,9 +34,7 @@ AllowUsers hpc
 EOF
 '
 docker cp "$SSH_PUBLIC_KEY" "$HEAD:/home/hpc/.ssh/authorized_keys"
-docker cp "$ROOT/scripts/hpc.py" "$HEAD:/usr/local/lib/hpc.py"
-python3 "$ROOT/scripts/hpc.py" config > "$ROOT/.runtime/client.json"
-docker cp "$ROOT/.runtime/client.json" "$HEAD:/etc/hpc/client.json"
+update_client
 # kubectl disertakan image node kind; validasi sebelum mengaktifkan login.
 docker exec "$HEAD" bash -ceu '
 command -v kubectl

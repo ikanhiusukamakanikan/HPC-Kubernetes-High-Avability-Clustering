@@ -4,7 +4,18 @@ Semua perintah di bawah dijalankan dari root repository pada terminal Linux Ubun
 
 ## Lingkungan dan dependensi
 
-Gunakan direktori pada filesystem Linux, misalnya `~/projects/hpc`, terutama untuk `SHARED_DIR`. Jangan gunakan `/mnt/c`, `/mnt/d`, SMB, atau direktori Windows untuk ekspor NFS VFS: kemampuan file handle dan permission berbeda. Pada WSL, salin atau clone repository ke direktori home Linux sebelum menjalankan setup. Docker daemon harus berjalan pada mesin Linux/WSL yang sama, bukan Docker context jarak jauh.
+Clone repository dari terminal Linux atau WSL 2 ke filesystem Linux. Ekspor NFS Ganesha VFS memerlukan filesystem seperti ext4 dengan file handle yang stabil. Hindari `/mnt/c`, `/mnt/d`, dan SMB untuk repository serta `SHARED_DIR`.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git
+mkdir -p ~/projects
+cd ~/projects
+git clone https://github.com/ikanhiusukamakanikan/HPC-Kubernetes-High-Avability-Clustering.git
+cd HPC-Kubernetes-High-Avability-Clustering
+```
+
+Docker Engine rootful dan watchdog berjalan di sistem Linux yang sama. Verifikasi `systemctl show-environment`. Pada WSL 2, jika systemd belum aktif, tambahkan `systemd=true` di bawah bagian `[boot]` dalam `/etc/wsl.conf`. Jalankan `wsl --shutdown` dari PowerShell, lalu buka kembali distro Linux. Watchdog memerlukan `sudo` untuk memasang unit systemd.
 
 Pasang Docker Engine mengikuti [panduan resmi Ubuntu](https://docs.docker.com/engine/install/ubuntu/) atau [Debian](https://docs.docker.com/engine/install/debian/). Pastikan akun dapat menjalankan `docker info` tanpa sudo, mengikuti [langkah pascainstalasi Docker](https://docs.docker.com/engine/install/linux-postinstall/). Keanggotaan grup docker memberikan kontrol setara root terhadap host lab.
 
@@ -33,7 +44,7 @@ Output cgroup harus `2`; backend yang dirancang adalah Docker Engine rootful. Ro
 
 Versi dasar: kind v0.31.0, Kubernetes v1.35.0 dengan digest image tetap, Kueue v0.20.4 dan API `v1beta2`. Versi image Debian/Python menggunakan tag distribusi; build berikutnya dapat mengambil pembaruan paket. Untuk reproduksi eksperimen, catat ID image yang dipakai dan jangan rebuild di tengah rangkaian pengujian.
 
-Sediakan setidaknya anggaran empat node sebesar 4 GiB RAM ditambah RAM OS, daemon Docker, cache image, dan proses build. Total kebutuhan host lebih besar dari batas container. Saat bootstrap, kind membuat node tanpa batas; batas CPU/RAM diterapkan sesudah instalasi paket dan sebelum Kueue/NFS dijalankan. Ini memungkinkan bootstrap, tetapi membutuhkan ruang RAM sementara yang cukup.
+Keempat node memiliki batas RAM total 8 GiB pada konfigurasi default. Sisakan RAM untuk OS, Docker, cache image, dan proses build. Saat bootstrap, kind membuat node tanpa batas. Skrip menerapkan batas CPU/RAM setelah instalasi paket dan sebelum Kueue serta NFS dijalankan.
 
 ## Konfigurasi awal
 
@@ -56,9 +67,21 @@ bash scripts/check.sh
 bash scripts/setup.sh
 ```
 
-Setup membangun image komputasi dan NFS, membuat empat node, memasang NFS client ke seluruh node, menyiapkan SSH di head, menetapkan batas Docker dan allocatable worker, lalu memasang Kueue dan NFS. NFS berupa Pod yang dipasang khusus pada head dan menggunakan direktori host yang di-bind melalui head. SSH berupa service langsung pada container head.
+Setup membangun image, membuat empat node, dan memasang NFS client, SSH, Kueue, serta NFS. Pada tahap terakhir, setup memasang dan mengaktifkan unit `hpc-head-recovery-<CLUSTER_NAME>.service`. Pemasangan meminjam sebentar waktu henti head untuk mempertahankan IP PV pada bridge kind, lalu memeriksa layanan sebelum mengaktifkan watchdog.
 
-Setup menolak menimpa cluster bernama sama. Jika setup gagal, baca troubleshooting; setelah memperbaiki penyebabnya, gunakan teardown untuk membuang cluster parsial dan jalankan setup kembali. Direktori hasil NFS tetap disimpan.
+Setup menolak menimpa cluster bernama sama. Untuk kegagalan di tahap watchdog, gunakan panduan troubleshooting agar dapat melanjutkan pemasangan pada cluster yang sama.
+
+## Upgrade cluster existing
+
+Dari working tree Linux yang sama dengan cluster existing, **pertahankan** `config/cluster.env`, `.runtime/kubeconfig`, dan direktori `SHARED_DIR`. Jalankan upgrade saat tidak ada Job aktif karena NFS di-rollout dan head dapat berhenti sementara.
+
+```bash
+bash scripts/upgrade-recovery.sh --yes
+bash scripts/head-recovery.sh probe
+bash tests/smoke.sh
+```
+
+Upgrade memuat image baru dengan tag `hpc-compute:checkpoint-v1`, memperbarui CLI di head, dan memasang watchdog. Job yang sudah dibuat tetap memakai template dan tag image sebelumnya. Job baru mendapat checkpoint secara default.
 
 ## Pemeriksaan setelah setup
 
@@ -72,6 +95,8 @@ kubectl -n kueue-system get pods
 kubectl -n hpc-system get pods
 kubectl -n hpc get pvc
 docker stats --no-stream
+bash scripts/head-recovery.sh probe
+systemctl is-active hpc-head-recovery-hpc.service
 bash tests/smoke.sh
 ```
 
@@ -89,7 +114,16 @@ bash scripts/hpc.sh wait "$JOB" --timeout 900
 bash scripts/hpc.sh result "$JOB"
 ```
 
-`--seconds` adalah durasi minimum komputasi, bukan sleep atau waktu eksekusi pasti. Program mengulang perhitungan prima sampai durasi minimum tercapai, lalu memverifikasi hasil dengan sieve. Pekerjaan tidak menggunakan MPI. Submit mencetak nama unik agar dapat dipakai oleh perintah selanjutnya. Nama juga dapat ditentukan melalui `--name`, maksimum 50 karakter DNS huruf kecil.
+`--seconds` menetapkan durasi minimum komputasi yang terakumulasi antarpercobaan. Program menghitung per blok, mengulang siklus sampai durasi terpenuhi, lalu memverifikasi hasil. `prime` menghitung bilangan prima hingga `--limit` secara inklusif dan memverifikasi dengan sieve. `sum-squares` menghitung jumlah kuadrat dalam rentang 1 sampai `--limit` dan memverifikasi dengan rumus tertutup. Submit mencetak nama unik. `--name` dapat menetapkan nama DNS huruf kecil hingga 50 karakter.
+
+```bash
+bash scripts/hpc.sh submit --workload sum-squares --limit 20000 --seconds 30
+bash scripts/hpc.sh submit --seconds 30 --checkpoint-interval 5
+# Baseline pengujian tanpa checkpoint:
+bash scripts/hpc.sh submit --seconds 30 --checkpoint-interval 0
+```
+
+Default `CHECKPOINT_INTERVAL=3` detik. Interval berlaku saat komputasi maju dan dapat tertunda oleh blok komputasi, penjadwalan CPU, atau I/O NFS. Perubahan default di `config/cluster.env` langsung berlaku untuk CLI host. Sinkronkan konfigurasi CLI SSH dengan `bash scripts/setup-ssh.sh --client-only`.
 
 Perintah lain:
 
@@ -130,9 +164,12 @@ data/shared/
     attempt.json                 status percobaan terakhir yang sempat ditulis
     events.jsonl                 progres bertimestamp UTC
     result.json                  hasil terverifikasi dari percobaan sukses
+  checkpoints/<job-uid>/<pod-uid>/
+    slot-0.json, slot-1.json     state aplikasi dengan checksum
   logs/                          tempat tambahan untuk arsip pengguna
 results/<run>/                   snapshot cluster dan laporan CSV
 results/campaign-<waktu>/        keluaran run-campaign.sh (satu folder per run + ringkasan)
+results/ha-<waktu>/              metrik skenario head, checkpoint, dan failover
 ```
 
 Pekerjaan prima menggunakan parameter CLI; tidak membutuhkan berkas input. Direktori input tersedia untuk pengembangan workload berikutnya. `attempt.json` yang masih `Running` setelah worker mati berarti proses tidak sempat menulis status akhir; bandingkan dengan snapshot Kubernetes. Jangan menafsirkan nilai itu sebagai proses masih hidup.
@@ -145,7 +182,7 @@ Tiga lapisan konfigurasi memiliki fungsi berbeda:
 
 | Parameter | Fungsi |
 |---|---|
-| `NODE_CPUS`, `NODE_MEMORY_MIB` | Batas nyata Docker untuk tiap node, default 1 CPU dan 1024 MiB |
+| `NODE_CPUS`, `NODE_MEMORY_MIB` | Batas nyata Docker untuk tiap node, default 1 CPU dan 2048 MiB |
 | `HEAD_CPUS`, `HEAD_MEMORY_MIB` | Override opsional head; kosong mengikuti nilai umum |
 | `WORKER_POD_CPU_M`, `WORKER_POD_MEMORY_MIB` | Anggaran scheduler untuk seluruh Pod per worker, termasuk Pod sistem |
 | `QUEUE_CPU_M`, `QUEUE_MEMORY_MIB` | Total requests pekerjaan yang boleh diterima Kueue |
@@ -194,7 +231,7 @@ Perubahan worker sebaiknya memakai rebuild agar allocatable, kuota, dan konfigur
 
 ## Menjalankan seluruh pengujian sekaligus
 
-Setelah smoke test lulus, `bash scripts/run-campaign.sh` menjalankan skenario normal, FIFO, dan recovery masing-masing tiga kali tanpa data kumulatif, dengan hasil di `results/campaign-<waktu>/`. Penjelasan lengkap dan syarat lulus ada di [PENGUJIAN.md](PENGUJIAN.md). Untuk presentasi, lihat [DEMO.md](DEMO.md).
+Setelah smoke test lulus, gunakan `bash scripts/run-campaign.sh` untuk regresi normal, FIFO, dan worker failover. Gunakan `bash tests/recovery.sh --yes --ssh-key ~/.ssh/hpc_lab` untuk injeksi kegagalan head, Pod, worker, dan kombinasi. Jalankan keduanya pada cluster lab yang sedang tidak dipakai. Panduan lengkap ada di [PENGUJIAN.md](PENGUJIAN.md).
 
 ## Menghapus cluster
 
@@ -202,7 +239,7 @@ Setelah smoke test lulus, `bash scripts/run-campaign.sh` menjalankan skenario no
 bash scripts/teardown.sh --yes
 ```
 
-Skrip menjalankan `kind delete cluster --name hpc` (nama mengikuti `CLUSTER_NAME`). Ini menghapus keempat container node serta seluruh status Kubernetes (Job, antrean, Pod Kueue dan NFS). Direktori `data/shared/` (berkas NFS) dan `results/` tetap ada. Tanpa `--yes`, skrip menolak berjalan.
+Teardown menonaktifkan dan melepas unit watchdog terlebih dahulu, lalu menghapus cluster kind beserta status Kubernetes. Direktori `data/shared/`, termasuk checkpoint, dan `results/` tetap ada. Skrip memerlukan `--yes`.
 
 Memeriksa bahwa cluster sudah hilang:
 

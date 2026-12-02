@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 bash "$ROOT/scripts/check.sh"
+sudo -v
 if kind get clusters | grep -Fxq "$CLUSTER_NAME"; then
   fail "Cluster $CLUSTER_NAME sudah ada. Setup tidak menimpa cluster; lihat panduan pemulihan setup."
 fi
@@ -9,12 +10,13 @@ chmod 700 "$ROOT/.runtime"
 SHARED_DIR="$(cd -- "$SHARED_DIR" && pwd)"
 export SHARED_DIR
 render "$ROOT/deploy/kind.yaml.tmpl" > "$ROOT/.runtime/kind.yaml"
-docker build -t hpc-compute:local "$ROOT/images/compute"
+docker build -t hpc-compute:checkpoint-v1 "$ROOT/images/compute"
+docker tag hpc-compute:checkpoint-v1 hpc-compute:local
 docker build -t hpc-nfs:local "$ROOT/images/nfs"
 kind create cluster --name "$CLUSTER_NAME" --image "$KIND_IMAGE" \
   --config "$ROOT/.runtime/kind.yaml" --kubeconfig "$KUBECONFIG" --wait 300s
 chmod 600 "$KUBECONFIG"
-kind load docker-image --name "$CLUSTER_NAME" hpc-compute:local hpc-nfs:local
+kind load docker-image --name "$CLUSTER_NAME" hpc-compute:checkpoint-v1 hpc-compute:local hpc-nfs:local
 HEAD="${CLUSTER_NAME}-control-plane"
 # NFS client berada di node karena kubelet melakukan mount, bukan di image pekerjaan.
 while IFS= read -r node; do
@@ -66,6 +68,7 @@ render "$ROOT/deploy/storage.yaml.tmpl" > "$ROOT/.runtime/storage.yaml"
 k apply -f "$ROOT/.runtime/storage.yaml"
 k -n hpc-system rollout status deployment/nfs --timeout=180s
 k -n hpc wait --for=jsonpath='{.status.phase}'=Bound pvc/shared --timeout=60s
+bash "$ROOT/scripts/head-recovery.sh" install
 k get nodes -o wide
 echo "Setup selesai. Uji integrasi: bash tests/smoke.sh"
 echo "SSH: ssh -p $SSH_PORT hpc@127.0.0.1"

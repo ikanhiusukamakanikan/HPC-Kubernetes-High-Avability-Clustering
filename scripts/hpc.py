@@ -13,7 +13,8 @@ import uuid
 
 def settings():
     defaults = {'JOB_CPU_M': '500', 'JOB_MEMORY_MIB': '128', 'JOB_LIMIT_CPU_M': '700',
-                'JOB_LIMIT_MEMORY_MIB': '256', 'EVICTION_SECONDS': '30'}
+                'JOB_LIMIT_MEMORY_MIB': '256', 'EVICTION_SECONDS': '30',
+                'CHECKPOINT_INTERVAL': '3'}
     path = Path('/etc/hpc/client.json')
     if path.exists():
         defaults.update(json.loads(path.read_text()))
@@ -27,7 +28,9 @@ def kubectl(*args, capture=False, body=None):
     return p.stdout if capture else None
 
 
-def manifest(name, limit, seconds, cfg):
+def manifest(name, limit, seconds, cfg, workload='prime', interval=None):
+    if interval is None:
+        interval = int(cfg.get('CHECKPOINT_INTERVAL', '3'))
     labels = {'app': 'hpc-compute', 'hpc.local/job': name}
     return {'apiVersion': 'batch/v1', 'kind': 'Job',
             'metadata': {'name': name, 'namespace': 'hpc',
@@ -49,13 +52,15 @@ def manifest(name, limit, seconds, cfg):
                              'maxSkew': 1, 'topologyKey': 'kubernetes.io/hostname',
                              'whenUnsatisfiable': 'ScheduleAnyway',
                              'labelSelector': {'matchLabels': {'app': 'hpc-compute'}}}],
-                         'containers': [{'name': 'compute', 'image': 'hpc-compute:local',
+                         'containers': [{'name': 'compute', 'image': 'hpc-compute:checkpoint-v1',
                              'imagePullPolicy': 'Never',
-                             'args': ['--limit', str(limit), '--seconds', str(seconds)],
+                             'args': ['--limit', str(limit), '--seconds', str(seconds),
+                                      '--workload', workload, '--checkpoint-interval', str(interval)],
                              'env': [{'name': 'JOB_NAME', 'value': name}] + [
                                  {'name': key, 'valueFrom': {'fieldRef': {'fieldPath': field}}}
                                  for key, field in [('POD_UID', 'metadata.uid'),
-                                                    ('POD_NAME', 'metadata.name'), ('NODE_NAME', 'spec.nodeName')]],
+                                                    ('POD_NAME', 'metadata.name'), ('NODE_NAME', 'spec.nodeName'),
+                                                    ('JOB_UID', "metadata.labels['batch.kubernetes.io/controller-uid']")]],
                              'resources': {
                                  'requests': {'cpu': cfg['JOB_CPU_M']+'m', 'memory': cfg['JOB_MEMORY_MIB']+'Mi'},
                                  'limits': {'cpu': cfg['JOB_LIMIT_CPU_M']+'m', 'memory': cfg['JOB_LIMIT_MEMORY_MIB']+'Mi'}},
@@ -72,6 +77,8 @@ def main():
     p.add_argument('--name')
     p.add_argument('--limit', type=int, default=50000)
     p.add_argument('--seconds', type=int, default=30)
+    p.add_argument('--workload', choices=('prime', 'sum-squares'), default='prime')
+    p.add_argument('--checkpoint-interval', type=int, help='Detik antar-checkpoint. 0 menonaktifkan checkpoint.')
     p.add_argument('--dry-run', action='store_true', help='Cetak JSON tanpa menghubungi cluster')
     sub.add_parser('config', help=argparse.SUPPRESS)
     sub.add_parser('status')
@@ -86,12 +93,18 @@ def main():
     if args.command == 'config':
         print(json.dumps(cfg, indent=2))
     elif args.command == 'submit':
-        name = args.name or ('prime-' + datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S') + '-' + uuid.uuid4().hex[:6])
+        name = args.name or (args.workload + '-' + datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')
+                             + '-' + uuid.uuid4().hex[:6])
         if not re.fullmatch(r'[a-z][a-z0-9-]{0,48}[a-z0-9]|[a-z]', name):
             parser.error('Nama harus 1..50 karakter DNS huruf kecil, tanpa tanda hubung di akhir.')
         if not 2 <= args.limit <= 2000000 or not 1 <= args.seconds <= 1200:
             parser.error('limit harus 2..2000000; seconds harus 1..1200')
-        job = manifest(name, args.limit, args.seconds, cfg)
+        interval = args.checkpoint_interval
+        if interval is None:
+            interval = int(cfg['CHECKPOINT_INTERVAL'])
+        if not 0 <= interval <= 1200:
+            parser.error('checkpoint-interval harus 0..1200')
+        job = manifest(name, args.limit, args.seconds, cfg, args.workload, interval)
         if args.dry_run:
             print(json.dumps(job, indent=2))
         else:
@@ -118,7 +131,15 @@ def main():
     elif args.command == 'wait':
         deadline = time.monotonic() + args.timeout
         while time.monotonic() < deadline:
-            job = json.loads(kubectl('get', 'job', args.name, '-o', 'json', capture=True))
+            try:
+                raw = kubectl('--request-timeout=5s', 'get', 'job', args.name,
+                              '--ignore-not-found', '-o', 'json', capture=True)
+            except subprocess.CalledProcessError:
+                time.sleep(2)
+                continue
+            if not raw.strip():
+                parser.exit(1, args.name + ' tidak ditemukan\n')
+            job = json.loads(raw)
             conditions = {c['type'] for c in job.get('status', {}).get('conditions', []) if c['status'] == 'True'}
             if 'Complete' in conditions:
                 print(args.name + ' Complete')

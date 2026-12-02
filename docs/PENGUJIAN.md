@@ -1,19 +1,58 @@
 # Pengujian dan analisis
 
-Dokumen ini berisi prosedur pengujian, cara menjalankannya secara otomatis, dan hasil yang sudah tercatat pada 17 November 2026 (bagian terakhir). Angka hanya boleh berasal dari eksperimen yang benar-benar dijalankan; jangan mengisi angka estimasi sebagai hasil pengukuran. Pengujian memakai pekerjaan independen, tanpa MPI, dengan parameter kecil agar fokus tetap pada antrean dan pemulihan.
+Gunakan pengujian offline untuk memeriksa kode dan kampanye kind untuk mengukur recovery dan antrean. Bagian terakhir merangkum bukti historis dari kampanye sebelum perubahan watchdog dan checkpoint.
 
 ## Pemeriksaan offline
 
 Tidak memerlukan Docker atau cluster:
 
 ```bash
-python3 -m unittest discover -s tests -p 'test_offline.py' -v
+python3 -m unittest discover -s tests -v
 find scripts tests -name '*.sh' -exec bash -n {} \;
 ```
 
 Paket `python3-yaml` diperlukan. Pemeriksaan meliputi hasil prima yang diketahui, penulisan output worker, template konfigurasi, penempatan Job, kebijakan pemulihan, dan perhitungan waktu pemulihan dari fixture. Fixture bukan hasil eksperimen cluster.
 
-## Kampanye otomatis (disarankan)
+## Kampanye recovery head dan checkpoint
+
+Setelah instalasi atau upgrade, jalankan pada cluster lab yang sedang tidak dipakai. Skenario menghentikan head atau worker dan dapat mengganggu pekerjaan yang sedang berjalan. Suite membuat dan membersihkan Job uji sendiri. Worker yang dimatikan untuk injeksi dinyalakan kembali setelah skenario selesai.
+
+```bash
+bash tests/smoke.sh
+bash tests/recovery.sh --yes --ssh-key ~/.ssh/hpc_lab
+# Pilih skenario atau tambah ulangan:
+bash tests/recovery.sh --yes --scenario combined --reps 3 --ssh-key ~/.ssh/hpc_lab
+```
+
+Jika `--ssh-key` diabaikan, suite memakai path dari `SSH_PUBLIC_KEY` tanpa akhiran `.pub`. Private key terenkripsi harus tersedia melalui `ssh-agent` untuk SSH noninteraktif. Suite mencatat fingerprint koneksi SSH pertama di `known_hosts` khusus run dan memeriksa fingerprint yang sama pada koneksi berikutnya.
+
+| Skenario | Gangguan dan syarat lulus |
+|---|---|
+| `head-stop`, `head-crash` | Hentikan head atau kirim SIGKILL. Container yang sama pulih, SSH dan NFS dapat digunakan, dan Job baru kembali melalui Kueue. |
+| `head-service`, `head-nfs` | Hentikan service SSH atau freeze proses Ganesha. Watchdog memperbaiki layanan dan Job baru berhasil. |
+| `pod-prime`, `pod-squares` | Hentikan container workload setelah checkpoint. Pod pengganti membaca progres nonnol untuk Job yang sama. |
+| `worker` | Hentikan compute node setelah checkpoint. Pod pengganti pada node sehat meneruskan `sum-squares`. |
+| `repeated` | Hentikan worker, lalu hentikan container Pod pengganti setelah ia menerbitkan checkpoint baru. Pod ketiga melanjutkan komputasi. |
+| `combined` | Hentikan worker dan head secara berurutan. Head yang sama pulih dan Job melanjutkan di worker lain. |
+
+Skenario head dan combined membandingkan UID node, Job, Workload pending, PV/PVC, antrean, serta konfigurasi Ganesha sebelum dan sesudah recovery. Semua skenario membandingkan hasil numerik dengan baseline yang dijalankan tanpa kegagalan. Pengujian offline juga mencakup kegagalan sebelum rename, checksum rusak, pemisahan UID Job, dan penghentian berulang proses pada kedua workload.
+
+### Metrik
+
+Suite menulis `metrics.json` di `results/ha-<waktu>/` atau direktori yang ditentukan dengan `--out`. Status gagal menghasilkan exit code nonnol. Timestamp menggunakan UTC.
+
+| Metrik | Definisi |
+|---|---|
+| Recovery time head | Selisih permintaan injeksi hingga kondisi semua probe sehat. Bila Docker memulihkan crash sebelum polling watchdog, digunakan probe penuh pertama yang lulus setelah head dimulai kembali. |
+| Recovery time Job | Selisih permintaan injeksi hingga event `resumed` pada Pod pengganti setelah membaca state. |
+| Recovery success rate | Kasus yang memenuhi kriteria dibagi jumlah kasus yang dicoba. Tersedia per skenario, seluruh injeksi head, dan seluruh injeksi Job. Kasus berulang mencatat setiap injeksi. |
+| Lost computation | Selisih nonnegatif antara progres terakhir yang teramati sebelum injeksi dan checkpoint yang dimuat, dalam unit aplikasi dan detik komputasi. Ini merupakan batas bawah karena blok setelah observasi terakhir mungkin ikut hilang. |
+| Job completion time | Selisih timestamp pembuatan Job dan `completionTime` Kubernetes. Termasuk antrean, percobaan, dan pemulihan. |
+| Checkpoint overhead | Jumlah dan waktu publikasi slot yang tercatat pada semua percobaan, persentasenya terhadap durasi aktif Job, serta selisih waktu penyelesaian baseline dengan interval 0 dan 3 detik. Waktu publikasi dapat mencakup tunggu I/O NFS. |
+
+Nilai waktu bergantung pada host dan beban. Jalankan beberapa ulangan dengan konfigurasi tetap untuk membandingkan hasil. Berkas kampanye historis berasal dari versi sebelum perbaikan ini.
+
+## Kampanye regresi normal, FIFO, dan worker
 
 `scripts/run-campaign.sh` menjalankan skenario normal, FIFO, dan recovery, masing-masing tiga kali, **tanpa data kumulatif**. Cluster harus sudah berjalan (`bash scripts/setup.sh`).
 
@@ -188,68 +227,20 @@ Arsipkan konfigurasi dan versi dari terminal host:
 docker version > results/docker-version.txt
 kind version > results/kind-version.txt
 kubectl --kubeconfig .runtime/kubeconfig version -o yaml > results/kubernetes-version.yaml
-docker image inspect hpc-compute:local hpc-nfs:local > results/images.json
+docker image inspect hpc-compute:checkpoint-v1 hpc-nfs:local > results/images.json
 cp config/cluster.env results/cluster.env
 ```
 
 Jangan menyertakan `.runtime/kubeconfig` atau private key pada pengumpulan tugas. Untuk BAB III–IV nantinya, gunakan CSV dan bukti kejadian aktual; jangan mengisi angka estimasi seolah hasil pengukuran.
 
-## Hasil yang tercatat (17 November 2026)
+## Hasil historis pada versi sebelumnya
 
-Sumber: sembilan folder `results/<skenario>-0N`. Karena folder tersebut kumulatif, angka di bawah dihitung ulang per skenario berdasarkan nama Job. Dari seluruh kampanye, 50 Job dikirim dan 50 Complete dengan hasil terverifikasi; terdapat 53 percobaan (tiga tambahan adalah percobaan yang terputus akibat worker dimatikan).
+Kampanye yang tersimpan menjalankan tiga ulangan untuk setiap skenario dan menyelesaikan 48 dari 48 Job dengan hasil terverifikasi. Sumber angka adalah [ringkasan kampanye](../results/campaign-20261118T062115Z/campaign-summary.md) dan berkas per run di folder yang sama.
 
-| Skenario | Run | Job per run | Complete dan terverifikasi |
-|---|---|---|---|
-| Smoke test | 2 | 1 | 2 dari 2 |
-| Normal | 3 | 9 | 27 dari 27 |
-| FIFO | 3 | 6 | 18 dari 18 |
-| Recovery | 3 | 1 | 3 dari 3 |
+| Skenario | Hasil |
+|---|---|
+| Normal | 27 Job terverifikasi. Setiap run mencatat distribusi 3 / 3 / 3 dan median penyelesaian 44 detik. |
+| FIFO | 18 Job terverifikasi. Urutan admission terjaga pada ketiga run dan waktu antre maksimum 80 hingga 84 detik. |
+| Recovery worker | 3 Job terverifikasi. Worker pengganti selalu berbeda dan mulai setelah 142,212 hingga 146,672 detik. |
 
-### Normal dan distribusi
-
-| Run | Job per worker (worker / worker2 / worker3) | Waktu antre terbesar | Median turnaround |
-|---|---|---|---|
-| normal-01 | 3 / 3 / 3 | 40 s | 43 s |
-| normal-02 | 3 / 3 / 3 | 20 s | 24 s |
-| normal-03 | 3 / 3 / 3 | 40 s | 43 s |
-
-Job berjalan dalam gelombang tiga (waktu antre sekitar 0, 20, dan 40 s), sesuai kuota tiga pekerjaan serentak dan Job 20 detik. `normal-02` tampak lebih cepat hanya karena Job 4 sampai 9 dikirim sekitar dua menit setelah Job 1 sampai 3, sehingga antrean lebih pendek; ini bukan percepatan.
-
-### FIFO
-
-| Run | Urutan admission = urutan submit | Waktu antre Job 1 sampai 6 (s) | Job per worker |
-|---|---|---|---|
-| fifo-01 | Ya | 0, 17, 32, 48, 64, 80 | 6 / 0 / 0 |
-| fifo-02 | Ya | 0, 17, 33, 49, 66, 82 | 6 / 0 / 0 |
-| fifo-03 | Ya | 0, 16, 33, 49, 65, 81 | 5 / 0 / 1 |
-
-Setiap Job menunggu Job di depannya (jarak sekitar 16 sampai 17 s, yaitu 15 s komputasi ditambah sekitar 2 s overhead). Pada skenario ini hanya satu Pod berjalan pada satu waktu, dan hampir semua Job mendarat di satu worker. Dugaan penyebabnya: Pod yang sudah selesai tidak dihitung oleh topology spread sehingga semua worker tampak sama kosong. Dugaan ini tidak dibuktikan oleh data; rancangan hanya menjanjikan spread sebagai preferensi.
-
-### Kegagalan dan pemulihan
-
-| Run | Worker dimatikan | Pengganti berjalan di | Waktu pemulihan | Turnaround Job | Hasil |
-|---|---|---|---|---|---|
-| recovery-01 | hpc-worker | hpc-worker2 | 145,3 s | 275 s | Complete, terverifikasi |
-| recovery-02 | hpc-worker | hpc-worker2 | 146,9 s | 277 s | Complete, terverifikasi |
-| recovery-03 | hpc-worker | hpc-worker3 | 146,9 s | 278 s | Complete, terverifikasi |
-
-Median 146,9 s, rentang 145,3 sampai 146,9 s. Setiap pengganti berjalan di worker lain, pada Pod baru dengan nama Job yang sama, dan mengulang komputasi 120 detik dari awal. Rentang yang sempit wajar karena penundaan berasal dari timer tetap, bukan proses acak. Waktu pemulihan adalah mulai percobaan pengganti dikurangi saat permintaan stop, bukan waktu sampai Job selesai.
-
-Rincian waktu pada `recovery-01` (nol = permintaan stop; dari `events.json`):
-
-| Detik | Kejadian | Komponen |
-|---|---|---|
-| 0 | Container worker dimatikan (`docker stop --time 0`) | `fail-worker.sh` |
-| sekitar 49 | NodeNotReady | Controller manager |
-| sekitar 79 | TaintManagerEviction (30 s setelah taint) | Taint manager |
-| sekitar 144 | KueueForcefullyDeleted (Pod dipaksa Failed) | Kueue |
-| sekitar 145 | Pod pengganti dibuat, dijadwalkan di worker lain, dan mulai | Job controller, scheduler, kubelet |
-
-Jadi sekitar 145 s adalah deteksi sekitar 49 s, toleration 30 s, dan masa tunggu Kueue sekitar 65 s. Ini bukan SLA; di repositori ini hanya `EVICTION_SECONDS` (30 s) yang dapat diubah.
-
-### Hal yang perlu dijelaskan saat membaca data lama
-
-1. Total per node pada `distribution.csv` tampak timpang (misalnya 31 / 11 / 11 pada `recovery-03`) karena kumulatif dan karena seluruh kegagalan mengenai `hpc-worker`. Per skenario, distribusi normal merata 3 / 3 / 3.
-2. `failure_cases` 1, 2, dan 3 pada tiga run recovery adalah akibat data kumulatif, bukan tiga kegagalan per run.
-3. `attempt.json` percobaan yang terputus tetap `Running` karena proses mati sebelum sempat menulis status akhir.
-4. Tiga ulangan pada satu mesin menunjukkan perilaku berulang, bukan statistik. Laporkan median dan rentang serta lingkungan pengujian.
+Versi historis mengulang pekerjaan dari awal pada Pod pengganti. Waktu pengukuran recovery worker berakhir ketika Pod pengganti mulai bekerja. Durasi itu mencakup deteksi node, toleration, pemrosesan Kueue, dan startup Pod. Catatan `attempt.json` dengan status `Running` dapat tertinggal dari proses yang berhenti mendadak. Gunakan status Job dan bukti node untuk menafsirkan percobaan tersebut.

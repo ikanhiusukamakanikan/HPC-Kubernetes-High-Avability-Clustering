@@ -4,7 +4,18 @@ Jalankan perintah kubectl dari host dengan `export KUBECONFIG="$PWD/.runtime/kub
 
 ## Setup terputus
 
-Setup tidak mendukung melanjutkan otomatis dan menolak cluster bernama sama. Periksa titik kegagalan, catat log, perbaiki konfigurasi, lalu jalankan `bash scripts/teardown.sh --yes` dan `bash scripts/setup.sh`. Teardown mempertahankan data/shared dan results. Jika ada Job yang perlu disimpan, ekspor bukti sebelum teardown.
+Setup menolak cluster bernama sama. Jika gangguan terjadi pada tahap pemasangan watchdog, perbaiki penyebabnya dan jalankan ulang `bash scripts/head-recovery.sh install`. File `.runtime/head-<CLUSTER_NAME>.json` menyimpan ID container, nama bridge, dan IP PV yang diperlukan jika pemasangan terputus saat mengatur jaringan. Simpan file itu bersama kubeconfig.
+
+## Head belum pulih
+
+```bash
+systemctl status hpc-head-recovery-hpc.service
+sudo journalctl -u hpc-head-recovery-hpc.service -n 100 --no-pager
+bash scripts/head-recovery.sh probe
+docker inspect hpc-control-plane
+```
+
+Sesuaikan nama `hpc` dengan `CLUSTER_NAME`. Event status juga tersimpan di `.runtime/head-<CLUSTER_NAME>.jsonl`. Periksa apakah daemon Docker dan bridge kind tersedia, ID head masih sama, dan alamat yang dicatat masih bebas saat head berhenti. Jika terjadi bentrok IP, bebaskan alamat PV yang dicatat agar watchdog bisa mencoba `docker start` lagi. Gangguan storage dan korupsi etcd memerlukan pemulihan terpisah. Hentikan watchdog dengan `sudo systemctl stop hpc-head-recovery-hpc.service` selama pemeliharaan terencana, lalu aktifkan kembali dengan `sudo systemctl start hpc-head-recovery-hpc.service`.
 
 ## Head kehabisan memori
 
@@ -55,13 +66,15 @@ PV sudah Bound tidak memastikan server berjalan. Setelah rebuild, IP head dapat 
 
 ## ImagePullBackOff atau ErrImageNeverPull
 
-Image lokal harus dimuat ke containerd internal kind. Jalankan `kind load docker-image --name hpc hpc-compute:local hpc-nfs:local`. Jika mengubah worker.py, build ulang lalu load ulang sebelum membuat Job baru. Jangan mengganti isi tag local di tengah eksperimen yang sama. Pod lama tidak otomatis berganti image.
+Image lokal harus dimuat ke containerd internal kind. Untuk Job baru gunakan `kind load docker-image --name hpc hpc-compute:checkpoint-v1 hpc-nfs:local`. Job dari sebelum upgrade tetap memakai `hpc-compute:local`. Pertahankan image yang sama selama satu eksperimen.
 
 ## SSH gagal
 
 Periksa path public key konfigurasi dan key yang diberikan lewat `ssh -i`. Jalankan `docker exec hpc-control-plane systemctl status ssh --no-pager` dan `docker exec hpc-control-plane sshd -t`. Pastikan port 2222 belum dipakai aplikasi lain. Key host berubah saat rebuild; hapus entri known_hosts lama hanya setelah memastikan perubahan itu memang akibat rebuild.
 
 ## Job tidak pulih setelah worker dihentikan
+
+Untuk Job baru, cari event `checkpoint` pada percobaan awal dan `resumed` pada Pod pengganti di `data/shared/output/<job>/<pod-uid>/events.jsonl`. Nilai `resumed_units=0` menunjukkan belum ada checkpoint valid atau checkpoint dimatikan. Periksa UID Job, izin tulis, kapasitas NFS, dan apakah Pod dibuat sebelum upgrade. Berkas checkpoint ada di `data/shared/checkpoints/<job-uid>/`.
 
 Periksa berurutan: container worker benar-benar stopped, node menjadi NotReady/Unknown, Pod mendapat deletionTimestamp, kemudian Pod menjadi Failed dan Pod pengganti dibuat. Periksa anotasi safe-to-forcefully-delete pada Pod serta argumen FailureRecoveryPolicy pada Deployment Kueue.
 

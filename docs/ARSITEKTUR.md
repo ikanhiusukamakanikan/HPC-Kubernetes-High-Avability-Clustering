@@ -1,10 +1,11 @@
 # Arsitektur dan batasan
 
-Proyek mengikuti dokumen awal: satu head node mengelola tiga compute node dalam cluster kind pada satu Docker Engine. Ketersediaan yang diuji adalah penyelesaian ulang pekerjaan saat compute node mati. Seluruh node tetap berbagi host fisik yang sama.
+Satu head node mengelola tiga compute node dalam cluster kind pada satu Docker Engine. Watchdog berjalan sebagai service systemd di host Linux. Aplikasi menyimpan progres ke NFS agar Job yang sama dapat dilanjutkan dari Pod pengganti.
 
 ```mermaid
 flowchart TD
     U[Pengguna terminal Bash] -->|SSH localhost 2222| H
+    M[Watchdog systemd pada host Linux] -->|Docker dan probe layanan| H
     subgraph H[Head node container kind]
         S[SSHD dan CLI hpc]
         A[API server scheduler etcd]
@@ -28,7 +29,15 @@ Head memakai label `hpc.local/role=head`. NFS dan controller Kueue dipasang ke h
 
 Worker memakai label `hpc.local/role=compute`. Template Job memiliki nodeSelector tersebut dan tidak memiliki toleration control plane. Kubernetes tetap mengelola jaringan dan DNS dengan komponen bawaan kind. Pod sistem dapat menggunakan worker; anggaran allocatable menyertakan kebutuhan mereka.
 
-NFS Ganesha menyediakan implementasi server userspace melalui VFS; layanan berjalan di network namespace head pada TCP 2049. PV menggunakan IP internal head dan ekspor `/shared`. Seluruh worker melakukan mount lewat NFS; direktori host tidak di-bind langsung ke worker. Direktori yang sama dapat dibaca akun SSH melalui `/srv/hpc`. NFS bukan storage dengan HA atau replikasi. Image NFS privileged dibatasi pada lab lokal.
+NFS Ganesha mengekspos `/shared` pada TCP 2049 melalui network namespace head. PV menunjuk ke IP internal head. Worker melakukan mount melalui NFSv4.1 dengan opsi `hard`. Akun SSH mengakses data yang sama di `/srv/hpc`. Ganesha memakai identitas server tetap dan menyimpan metadata recovery NFSv4 pada `/var/lib/hpc/ganesha` di container head, sehingga metadata tersedia saat Pod Ganesha diganti. Berkas hasil dan checkpoint tetap berada pada sumber bind mount di host.
+
+## Pemulihan head
+
+Watchdog memeriksa container kind berdasarkan ID dan label cluster yang dicatat saat instalasi. Saat container berhenti, watchdog menjalankan `docker start` pada ID tersebut. Jika Docker melaporkan container dipause, watchdog menjalankan `docker unpause`. Instalasi menetapkan kembali IP dan alias head pada bridge kind agar URL control plane, file handle ekspor, dan alamat PV tetap dapat dipakai.
+
+Watchdog memeriksa systemd containerd dan kubelet, API `/readyz` yang mencakup koneksi etcd, kesiapan scheduler dan controller manager, banner SSH, respons RPC NFSv4, serta kesiapan Deployment NFS dan Kueue. Kegagalan layanan yang bertahan 30 detik memicu tindakan yang sesuai. Watchdog me-restart layanan systemd, memulai ulang Pod layanan melalui Deployment, atau me-restart container head yang sama jika control plane bermasalah. Setelah head mulai ulang, jendela startup 75 detik memberi waktu pemulihan sebelum restart layanan berikutnya. Interval polling 5 detik berlaku di antara putaran probe. Timeout dan jeda antartindakan memengaruhi durasi pemulihan. [Endpoint kesehatan Kubernetes](https://kubernetes.io/docs/reference/using-api/health-checks/), [alamat statis Docker](https://docs.docker.com/reference/cli/docker/network/connect/).
+
+Kubelet memulai kembali static Pod dari manifest kubeadm. Etcd dan konfigurasi tetap pada filesystem container atau volume kind yang sama. Scheduler dan Kueue meneruskan rekonsiliasi Job dari etcd. Watchdog mencatat kondisi sehat ketika semua probe lulus. Mount NFS `hard` dapat memblokir I/O worker hingga NFS pulih. Skenario integrasi juga memeriksa autentikasi SSH, admission dan eksekusi Job baru, serta preservasi UID Job dan Workload yang menunggu.
 
 ## Pengiriman dan penjadwalan
 
@@ -50,21 +59,23 @@ Job menggunakan `restartPolicy: Never`, `podReplacementPolicy: Failed`, `backoff
 
 Kueue dijalankan dengan feature gate `FailureRecoveryPolicy=true`. Template Pod secara eksplisit memberi anotasi `kueue.x-k8s.io/safe-to-forcefully-delete: "true"`. Controller ini mengubah Pod yang tertahan terminating di node unreachable menjadi Failed setelah masa tunggunya. Job controller membuat Pod pengganti pada worker yang masih tersedia. Tidak perlu submit ulang, menghapus Job, atau menghapus finalizer secara manual.
 
-Fitur tersebut masih Alpha pada versi yang ditetapkan. Ia dipakai hanya untuk pekerjaan independen yang aman dijalankan ulang: setiap Pod menulis ke direktori UID berbeda, tanpa efek samping eksternal atau berkas hasil bersama yang ditimpa. Simulasi menghentikan container worker dengan timeout nol, sehingga proses lama benar-benar dihentikan. Jangan menganggap pola ini menjamin exactly-once untuk aplikasi lain atau aman untuk network partition dengan penulis data bersama.
+Fitur tersebut masih Alpha pada versi yang ditetapkan. Setiap Pod independen menulis hasil dan checkpoint ke direktori UID percobaannya sendiri. Simulasi compute failure menghentikan container worker dengan timeout nol agar proses lama berhenti.
 
-Perhitungan selalu dimulai ulang. Tidak ada checkpoint atau migrasi proses hidup. Berkas parsial tidak dianggap sebagai hasil sukses; hanya `result.json` dengan `verified: true` yang menyatakan keluaran terverifikasi. Kondisi Job `Complete` juga harus diperiksa untuk keberhasilan cluster.
+Workload `prime` dan `sum-squares` menggunakan checkpoint aplikasi setelah blok komputasi. State berisi cursor, agregat parsial, siklus lengkap, hasil siklus terakhir dan durasi komputasi kumulatif. Masing-masing workload mendefinisikan fungsi untuk menghitung satu blok dan memverifikasi hasil akhir. Workload lain dapat menggunakan penyimpanan yang sama dengan mendefinisikan state, satuan progres monotonik, validasi state, dan cara melanjutkan komputasi dari state tersebut.
+
+Checkpoint disimpan menurut **UID Job Kubernetes** dan **UID Pod**. Masing-masing Pod menulis dua slot bergantian dengan berkas sementara, `fsync`, dan rename atomik pada direktori yang sama. Saat mulai, Pod pengganti memvalidasi versi format, identitas dan parameter Job, checksum, serta bentuk state. Ia memilih progres tertinggi yang valid dari seluruh percobaan. Berkas sementara atau slot rusak diabaikan. Percobaan tertinggal hanya dapat memperbarui slotnya sendiri. Jika belum ada checkpoint yang valid, Pod mulai dari progres nol. Keberhasilan Job memerlukan status `Complete` dan hasil terverifikasi.
 
 ## Catatan dari hasil pengukuran
 
 Ringkasan hasil ada di [PENGUJIAN.md](PENGUJIAN.md). Tiga pengamatan relevan untuk arsitektur:
 
-- **Waktu pemulihan sekitar 145 s** terdiri dari deteksi node sekitar 49 s, toleration 30 s, masa tunggu Kueue sekitar 65 s, dan sekitar 1 s penjadwalan ulang (run `recovery-01`). Hanya `EVICTION_SECONDS` yang dapat diubah di repositori ini; menurunkannya mempercepat pemulihan tetapi membuat Pod lebih mudah diusir saat node hanya terganggu sebentar.
+- **Waktu pemulihan worker historis sekitar 142 hingga 147 detik.** Run `recovery-01` mencatat deteksi sekitar 50 detik, toleration 30 detik, masa tunggu Kueue sekitar 65 detik, dan sekitar 1 detik untuk penjadwalan ulang. Menurunkan `EVICTION_SECONDS` bisa mempercepat failover dan meningkatkan kemungkinan eviction saat gangguan singkat.
 - **Distribusi** merata 3 / 3 / 3 saat tiga Job berjalan bersamaan, tetapi pada kuota satu pekerjaan hampir semua Job mendarat di satu worker. Topology spread adalah preferensi (`ScheduleAnyway`), bukan jaminan; penyebab pastinya belum dibuktikan.
 - **Kuota Kueue tidak mengecil saat worker mati**, sehingga Job admitted dapat Pending sampai worker sehat bebas.
 
 ## Batasan evaluasi
 
-Head, NFS, host Docker, dan laptop adalah titik tunggal kegagalan. Tidak ada pengujian kegagalan head, storage failover, multi-control-plane, MPI, GPU, atau autoscaling. Batas memori head 1 GiB perlu dibuktikan pada lingkungan aktual dan mungkin perlu dinaikkan.
+API, antrean, SSH, dan NFS memiliki masa henti selama pemulihan head tunggal. Watchdog bergantung pada host Linux dan Docker yang dapat beroperasi, serta container dan data etcd yang masih utuh. Kehilangan container atau disk, korupsi etcd, bentrok IP pada bridge, dan kegagalan fisik host memerlukan pemulihan di luar watchdog. Durabilitas checkpoint saat host kehilangan daya bergantung pada jaminan filesystem dan server NFS. Ada potensi komputasi ulang sejak checkpoint terakhir, khususnya sebelum checkpoint pertama atau saat I/O tertahan. Format ini mendukung state aplikasi yang kooperatif dengan satu pekerjaan logis per Job. Aplikasi dengan side effect eksternal, MPI, dan jaminan exactly-once saat partisi jaringan berada di luar cakupan. Semua Pod lab memakai UID Linux yang sama. Isolasi UID Job mencegah pencampuran state antar-Job, sementara kontrol akses antar pengguna berada di luar desain.
 
 Log menggunakan timestamp UTC. Node berbagi kernel/clock host, sehingga perbandingan antar-node menggunakan clock host yang sama. Eksperimen mengukur perilaku orkestrasi lokal; hasilnya tidak mewakili jaringan atau performa cluster fisik terpisah.
 

@@ -11,6 +11,7 @@ from string import Template
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'images/compute'))
 
 
 def load(name, path):

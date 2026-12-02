@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 [[ $(uname -s) == Linux ]] || fail 'Jalankan di Linux/WSL, bukan PowerShell atau Git Bash.'
-for tool in docker kind kubectl python3 ssh curl; do
+for tool in docker kind kubectl python3 ssh curl systemctl sudo; do
   command -v "$tool" >/dev/null || fail "Dependensi belum tersedia: $tool"
 done
+systemctl show-environment >/dev/null || fail 'Watchdog memerlukan systemd aktif pada host Linux/WSL.'
 python3 -c 'import yaml' || fail 'Pasang python3-yaml (lihat panduan).'
 docker info >/dev/null
 [[ $(docker info --format '{{.OSType}}') == linux ]] || fail 'Docker harus menggunakan container Linux.'
@@ -17,6 +18,8 @@ docker info >/dev/null
 for key in NODE_MEMORY_MIB HEAD_MEMORY_MIB WORKER_POD_CPU_M WORKER_POD_MEMORY_MIB QUEUE_CPU_M QUEUE_MEMORY_MIB JOB_CPU_M JOB_MEMORY_MIB JOB_LIMIT_CPU_M JOB_LIMIT_MEMORY_MIB EVICTION_SECONDS SSH_PORT; do
   [[ ${!key} =~ ^[1-9][0-9]*$ ]] || fail "$key harus integer positif."
 done
+[[ "$CHECKPOINT_INTERVAL" =~ ^(0|[1-9][0-9]*)$ ]] && (( CHECKPOINT_INTERVAL <= 1200 )) \
+  || fail 'CHECKPOINT_INTERVAL harus 0..1200.'
 python3 - <<'PY'
 import os
 e = os.environ
